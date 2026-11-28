@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         USTB-BYYT-加权成绩·课程排名·批量查询
 // @namespace    https://github.com/wishes1129/ustb-grade-enhancer
-// @version      11.2.1
+// @version      11.2.2
 // @description  适配2026年11月接口收紧：旧 grcjcxByXjid 已固定返回本人成绩，改走 getXs(学号→主修方案) + queryXflbyq1(→成绩)，学籍ID缺失回退 queryXueji；辅修课按辅修方案+教学计划自动识别排除；本人查询合并课程排名；加权计算、单人/Excel批量查询、成绩页表格联动
 // @author       wishes1129 (汪其年)
 // @match        https://byyt.ustb.edu.cn/*
@@ -72,14 +72,16 @@
         for (const item of (zhu.kclb_list || [])) kclbMap[safeText(item.dm)] = safeText(item.mc);
         return { zhu: zhu, fu: fu, kclbMap: kclbMap };
     }
-    // 主修教学计划课程代码集合（按 fah 缓存，同方案学生共享）
-    async function getPlanKcdm(xh, fah) {
+    // 主修教学计划课程（按 fah 缓存，同方案学生共享）：课程代码集合 + 展示字段映射
+    async function getPlan(xh, fah) {
         if (PLAN_CACHE.has(fah)) return PLAN_CACHE.get(fah);
         const j = await postForm('/xspyyjsfasq/queryGrjhKcList1', { pylx: '1', pylb: '1', xh: xh, fah: fah });
         const list = (j && Array.isArray(j.content)) ? j.content : [];
         const set = new Set(list.map(r => safeText(r.kcdm)).filter(Boolean));
-        PLAN_CACHE.set(fah, set);
-        return set;
+        const rowMap = new Map(list.map(r => [safeText(r.kcdm), r]));
+        const val = { set: set, rowMap: rowMap };
+        PLAN_CACHE.set(fah, val);
+        return val;
     }
     // 学籍ID + 主修方案 → 全部已修课程成绩（queryXflbyq1）
     async function getGrades(xh) {
@@ -105,34 +107,50 @@
             return a._ord - b._ord;
         });
         // 辅修课标记：出现在辅修方案成绩集、且不在主修教学计划里的课程（sffx 参数无效，需自行区分）
+        let plan = null;
+        try { plan = await getPlan(safeText(zhu.xh) || xh, zhu.fah); } catch (e) { log('教学计划获取失败', e.message); }
         if (fa.fu) {
             try {
                 const fuJ = await postJson('/cjgl/cjzhtjcx/cjcx/queryXflbyq1', Object.assign({}, qBody, { fah: fa.fu.fah }));
                 const fuKeys = new Set(((fuJ && fuJ.xflbyqkc) || []).map(r => safeText(r.kcdm)).filter(Boolean));
-                if (fuKeys.size) {
-                    const req = await getPlanKcdm(safeText(zhu.xh) || xh, zhu.fah);
+                if (fuKeys.size && plan) {
                     for (const r of list) {
                         const kcdm = safeText(r.kcdm);
-                        if (kcdm && fuKeys.has(kcdm) && !req.has(kcdm)) r.xscjlb = '辅修';
+                        if (kcdm && fuKeys.has(kcdm) && !plan.set.has(kcdm)) r.xscjlb = '辅修';
                     }
                 }
             } catch (e) { log('辅修标记失败(不影响主修成绩)', e.message); }
         }
-        // 课程类别名兜底：新接口 kclbmc 常为空，用 getXs 的 kclb_list 字典补齐（展示+排除规则都依赖）
+        // 展示字段补齐：表格列读取 kclb(课程类别)/kcxz(课程性质)/khfs(考核方式)/yxmc(开课院系)，
+        // 新接口这些字段为空。方案内课程用教学计划清单映射；方案外课程用 kclb_list 字典补类别
         for (const r of list) {
-            if (!safeText(r.kclbmc) && r.kclbdm && fa.kclbMap[safeText(r.kclbdm)]) r.kclbmc = fa.kclbMap[safeText(r.kclbdm)];
+            const kcdm = safeText(r.kcdm);
+            const p = plan && kcdm ? plan.rowMap.get(kcdm) : null;
+            if (p) {
+                if (!safeText(r.kclb) && !safeText(r.kclbmc)) { r.kclb = safeText(p.kclbmc); r.kclbmc = safeText(p.kclbmc); }
+                if (!safeText(r.kcxz) && !safeText(r.kcxzmc)) { r.kcxz = safeText(p.kcxzmc); r.kcxzmc = safeText(p.kcxzmc); }
+                if (!safeText(r.khfs) && !safeText(r.khfsmc)) { r.khfs = safeText(p.khfsmc); r.khfsmc = safeText(p.khfsmc); }
+                if (!safeText(r.yxmc) && safeText(p.kkyxmc)) r.yxmc = safeText(p.kkyxmc);
+                if (!(r.xs != null && r.xs !== '') && p.xszxs != null) r.xs = p.xszxs;
+            } else if (r.kclbdm && fa.kclbMap[safeText(r.kclbdm)]) {
+                if (!safeText(r.kclb) && !safeText(r.kclbmc)) { r.kclb = fa.kclbMap[safeText(r.kclbdm)]; r.kclbmc = fa.kclbMap[safeText(r.kclbdm)]; }
+            }
         }
-        // 本人查询：从旧接口合并课程排名 pm/zrs（旧接口只认登录本人）
+        // 本人查询：从旧接口合并课程排名 pm/zrs 及全部展示字段（旧接口只认登录本人，但字段最全）
         try {
             if (await getOwnXh() === xh.toUpperCase()) {
                 const meJ = await postJson('/cjgl/grcjcx/grcjcxByXjid', { xn: null, xq: null, kcmc: null, cxbj: '-1', pylx: '1', current: 1, pageSize: 500, xscjlb: null, sffx: null, xjid: xh });
                 const meMap = new Map((((meJ && meJ.content && meJ.content.list) || [])).map(r => [safeText(r.kcdm) + '|' + safeText(r.xnxqmc || r.xnxq), r]));
                 for (const r of list) {
                     const o = meMap.get(safeText(r.kcdm) + '|' + safeText(r.xnxqmc || r.xnxq));
-                    if (o && o.pm != null && o.pm !== '') { r.pm = o.pm; r.zrs = o.zrs; }
+                    if (!o) continue;
+                    if (o.pm != null && o.pm !== '') { r.pm = o.pm; r.zrs = o.zrs; }
+                    for (const k of ['yxmc', 'kcxz', 'khfs', 'bkcx', 'xs', 'kclb', 'kclbmc']) {
+                        if (!safeText(r[k]) && o[k] != null && o[k] !== '') r[k] = o[k];
+                    }
                 }
             }
-        } catch (e) { log('排名合并失败', e.message); }
+        } catch (e) { log('本人数据合并失败', e.message); }
         // 展示行整理：去掉方案联查产生的空行/重复行（同课同学期多记录时优先保留有成绩的）
         const dispMap = new Map();
         for (const r of list) {
@@ -562,7 +580,7 @@
 
     // ==================== 启动 ====================
     function start() {
-        log('启动 v11.2.1，当前页面:', location.href);
+        log('启动 v11.2.2，当前页面:', location.href);
         ensurePanel();
         getOwnXh();
         setContent('✅ 已就绪（2026-11 接口收紧适配）<div style="font-size:11px;color:#aaa;margin-top:4px;">getXs(方案) → queryXflbyq1(成绩)；辅修课按辅修方案+教学计划自动识别排除；<br>查自己时自动合并课程排名（他人成绩教务已不提供排名）；拓展/创新创业等类别课按新接口分类排除。</div>');
