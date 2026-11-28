@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         USTB-BYYT-加权成绩·课程排名·批量查询
 // @namespace    https://github.com/wishes1129/ustb-grade-enhancer
-// @version      11.3.0
+// @version      11.3.1
 // @description  适配2026年11月接口收紧：旧 grcjcxByXjid 已固定返回本人成绩，改走 getXs(学号→主修方案) + queryXflbyq1(→成绩)，学籍ID缺失回退 queryXueji；辅修课按辅修方案+教学计划自动识别排除；本人查询合并课程排名；加权计算、单人/Excel批量查询、成绩页表格联动
 // @author       wishes1129 (汪其年)
 // @match        https://byyt.ustb.edu.cn/*
@@ -178,9 +178,69 @@
         return { rows: rows, raw: raw, stu: stu };
     }
 
+    // ==================== 页面表格联动 ====================
+    // 成绩页表格与面板明细双视图：查询后把数据同步进 学生学习进度查询 页的表格（v10 体验），
+    // 面板内另有可折叠明细。同步失败时打开成绩页标签并重试
+    function walkForTableComp(rootApp) {
+        let target = null;
+        const walk = (v, depth) => {
+            if (!v || depth > 8 || target) return;
+            const d = v.$data || {};
+            if (d.grcjcxcolumns1 && Array.isArray(d.data)) { target = v; return; }
+            (v.$children || []).forEach(c => walk(c, depth + 1));
+        };
+        walk(rootApp, 0);
+        return target;
+    }
+    function findTableComp() {
+        try {
+            // 1) 顶层窗口（直接打开 /cjgl/grcjcx/go/1 的场景）
+            if (window.app) {
+                const t = walkForTableComp(window.app);
+                if (t) return t;
+            }
+            // 2) 主界面外壳：表格组件在 iframe 内（同源，可直接访问）
+            const iframes = document.querySelectorAll("iframe");
+            for (const f of iframes) {
+                try {
+                    const w2 = f.contentWindow;
+                    if (w2 && w2.app) {
+                        const t = walkForTableComp(w2.app);
+                        if (t) return t;
+                    }
+                } catch (e) { }
+            }
+        } catch (e) { }
+        return null;
+    }
+    // 把查询到的学生成绩切换进页面表格
+    function swapTable(rawRows, xh) {
+        const comp = findTableComp();
+        if (!comp) return false;
+        try {
+            comp.xjid = xh;
+            comp.data = rawRows;
+            comp.data.forEach(r => { if (r.pm != null && r.pm !== '' && r.zrs) r.cjbzmc = '排名 ' + r.pm + '/' + r.zrs; });
+            return true;
+        } catch (e) { return false; }
+    }
+    // 不在成绩页时，调用外壳函数打开“学生学习进度查询”标签页
+    function openGrcjcxTab() {
+        try {
+            const fn = (window.parent && window.parent.bnavbtnFn) || window.bnavbtnFn;
+            if (typeof fn === 'function') { fn('', 'u' + Date.now(), '学生学习进度查询', '/cjgl/grcjcx/go/1', ''); return true; }
+        } catch (e) { }
+        return false;
+    }
+    // 带重试的同步：页面加载慢时每秒重试，最多 attempts 次；状态只写 #ustb-swap-status，
+    // 不重写整个面板（避免覆盖新查询结果）
+    function swapTableWithRetry(rawRows, xh, attempts, done) {
+        if (swapTable(rawRows, xh)) { if (done) done(true); return; }
+        if (attempts <= 0) { if (done) done(false); return; }
+        setTimeout(() => swapTableWithRetry(rawRows, xh, attempts - 1, done), 1000);
+    }
+
     // ==================== 面板课程明细视图 ====================
-    // v11.3 起不再联动“学生学习进度查询”页表格（新接口数据为替身，联动意义不大），
-    // 改为面板内直接展开课程明细：学期/课程/学分/成绩/排名/计入
     function detailHtml(details) {
         const esc = s => safeText(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
         const rows = details.map(d => {
@@ -323,7 +383,7 @@
         panel.style.cssText = 'position:fixed;bottom:10px;right:10px;z-index:2147483646;background:rgba(0,0,0,0.88);color:#fff;border-radius:8px;font-size:13px;line-height:1.6;width:430px;box-shadow:0 2px 10px rgba(0,0,0,0.5);user-select:none;overflow:hidden;';
         panel.innerHTML =
             '<div id="ustb-header" style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;cursor:move;background:rgba(255,255,255,0.1);font-weight:bold;">' +
-                '<span>📊 USTB 成绩增强 v11.3</span>' +
+                '<span>📊 USTB 成绩增强 v11.3.1</span>' +
                 '<button id="ustb-close" style="background:transparent;border:none;color:#fff;font-size:18px;cursor:pointer;padding:0 4px;line-height:1;">×</button>' +
             '</div>' +
             '<div id="ustb-content" style="padding:10px 12px;">等待操作…</div>' +
@@ -384,7 +444,7 @@
         setContent('⏳ 查询 ' + xh + ' …');
         try {
             // 单人查询并行取一次学籍用于展示姓名/专业（批量查询用 Excel 姓名列，不多耗请求）
-            const [{ rows, stu }, xjInfo] = await Promise.all([
+            const [{ rows, raw, stu }, xjInfo] = await Promise.all([
                 getGrades(xh),
                 getXueji(xh).catch(() => null)
             ]);
@@ -396,9 +456,25 @@
                 '<div>✅ ' + who + '（共 ' + stats.total + ' 门记录）</div>' +
                 '<div style="margin-top:4px;">📈 加权均分：<b style="font-size:16px;">' + (stats.score != null ? stats.score.toFixed(4) : 'N/A') + '</b></div>' +
                 '<div>学分 ' + stats.credits.toFixed(1) + ' ｜ 计入 ' + stats.valid + ' 门 ｜ 排除 ' + stats.excluded + ' 门' + (xnxq ? ' ｜ 筛选 ' + xnxq : '') + '</div>' +
+                '<div id="ustb-swap-status" style="color:#9fe;margin-top:4px;">📋 正在同步到成绩页表格…</div>' +
                 '<div class="ustb-detail-toggle" style="cursor:pointer;color:#9fe;margin-top:4px;user-select:none;">▶ 课程明细（' + stats.total + '）</div>' +
                 '<div id="ustb-detail" style="display:none;max-height:220px;overflow:auto;font-size:11px;line-height:1.7;margin-top:4px;border-top:1px solid rgba(255,255,255,0.15);padding-top:4px;">' + detailHtml(stats.details) + '</div>'
             );
+            // 同步成绩页表格（面板明细不受影响；状态只更新 #ustb-swap-status 一行）
+            const swappedNow = swapTable(raw || [], xh);
+            if (swappedNow) {
+                const s = document.getElementById('ustb-swap-status');
+                if (s) s.textContent = '📋 成绩页表格已同步为该学生成绩';
+            } else {
+                openGrcjcxTab();
+                swapTableWithRetry(raw || [], xh, 10, (ok) => {
+                    const s = document.getElementById('ustb-swap-status');
+                    if (!s) return; // 面板已被新查询重渲染，放弃
+                    s.textContent = ok ? '📋 成绩页表格已同步为该学生成绩'
+                        : '📋 表格未同步成功——手动打开“学生学习进度查询”页后再查一次';
+                    s.style.color = ok ? '#9fe' : '#ffb';
+                });
+            }
         } catch (e) {
             setContent('❌ 查询失败：' + e.message);
         }
@@ -471,7 +547,8 @@
             const s = students[i];
             setContent('<div>📊 批量查询中…</div><div>进度：' + (i + 1) + ' / ' + students.length + '</div><div>当前：' + s.xh + ' ' + s.name + '</div>');
             try {
-                const { rows, stu } = await getGrades(s.xh);
+                const { rows, raw, stu } = await getGrades(s.xh);
+                swapTable(raw || [], s.xh); // v10 行为：批量时成绩页表格随查询切换
                 const stats = calc(rows, xnxq);
                 const xm = s.name || safeText(stu.xm);
                 results.push({ xh: s.xh, name: xm, score: stats.score, credits: stats.credits, valid: stats.valid, excluded: stats.excluded, total: stats.total, error: '', _details: stats.details });
@@ -531,7 +608,7 @@
 
     // ==================== 启动 ====================
     function start() {
-        log('启动 v11.3.0，当前页面:', location.href);
+        log('启动 v11.3.1，当前页面:', location.href);
         ensurePanel();
         getOwnXh();
         setContent('✅ 已就绪（2026-11 接口收紧适配）<div style="font-size:11px;color:#aaa;margin-top:4px;">getXs(方案) → queryXflbyq1(成绩)；辅修课按辅修方案+教学计划自动识别排除；<br>查自己时自动合并课程排名（他人成绩教务已不提供排名）；拓展/创新创业等类别课按新接口分类排除。</div>');
