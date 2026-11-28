@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         USTB-BYYT-加权成绩·课程排名·批量查询
 // @namespace    https://github.com/wishes1129/ustb-grade-enhancer
-// @version      11.2.4
+// @version      11.3.0
 // @description  适配2026年11月接口收紧：旧 grcjcxByXjid 已固定返回本人成绩，改走 getXs(学号→主修方案) + queryXflbyq1(→成绩)，学籍ID缺失回退 queryXueji；辅修课按辅修方案+教学计划自动识别排除；本人查询合并课程排名；加权计算、单人/Excel批量查询、成绩页表格联动
 // @author       wishes1129 (汪其年)
 // @match        https://byyt.ustb.edu.cn/*
@@ -178,63 +178,23 @@
         return { rows: rows, raw: raw, stu: stu };
     }
 
-    // ==================== 页面表格联动 ====================
-    function walkForTableComp(rootApp) {
-        let target = null;
-        const walk = (v, depth) => {
-            if (!v || depth > 8 || target) return;
-            const d = v.$data || {};
-            if (d.grcjcxcolumns1 && Array.isArray(d.data)) { target = v; return; }
-            (v.$children || []).forEach(c => walk(c, depth + 1));
-        };
-        walk(rootApp, 0);
-        return target;
-    }
-    function findTableComp() {
-        try {
-            // 1) 顶层窗口（直接打开 /cjgl/grcjcx/go/1 的场景）
-            if (window.app) {
-                const t = walkForTableComp(window.app);
-                if (t) return t;
-            }
-            // 2) 主界面外壳：表格组件在 iframe 内（同源，可直接访问）
-            const iframes = document.querySelectorAll("iframe");
-            for (const f of iframes) {
-                try {
-                    const w2 = f.contentWindow;
-                    if (w2 && w2.app) {
-                        const t = walkForTableComp(w2.app);
-                        if (t) return t;
-                    }
-                } catch (e) { }
-            }
-        } catch (e) { }
-        return null;
-    }
-    // 把查询到的学生成绩切换进页面表格（queryXflbyq1 行字段与旧接口基本同名，可直接喂）
-    function swapTable(rawRows, xh) {
-        const comp = findTableComp();
-        if (!comp) return false;
-        try {
-            comp.xjid = xh;
-            comp.data = rawRows;
-            comp.data.forEach(r => { if (r.pm != null && r.pm !== '' && r.zrs) r.cjbzmc = '排名 ' + r.pm + '/' + r.zrs; });
-            return true;
-        } catch (e) { return false; }
-    }
-    // 不在成绩页时，调用外壳函数打开“学生学习进度查询”标签页
-    function openGrcjcxTab() {
-        try {
-            const fn = (window.parent && window.parent.bnavbtnFn) || window.bnavbtnFn;
-            if (typeof fn === 'function') { fn('', 'u' + Date.now(), '学生学习进度查询', '/cjgl/grcjcx/go/1', ''); return true; }
-        } catch (e) { }
-        return false;
-    }
-    // 带重试的切换：页面加载慢时每秒重试，最多 attempts 次
-    function swapTableWithRetry(rawRows, xh, attempts, done) {
-        if (swapTable(rawRows, xh)) { if (done) done(true); return; }
-        if (attempts <= 0) { if (done) done(false); return; }
-        setTimeout(() => swapTableWithRetry(rawRows, xh, attempts - 1, done), 1000);
+    // ==================== 面板课程明细视图 ====================
+    // v11.3 起不再联动“学生学习进度查询”页表格（新接口数据为替身，联动意义不大），
+    // 改为面板内直接展开课程明细：学期/课程/学分/成绩/排名/计入
+    function detailHtml(details) {
+        const esc = s => safeText(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const rows = details.map(d => {
+            const ok = d.counted === '是';
+            const color = ok ? '#9fe' : '#bbb';
+            const pm = d.pm ? ' 排名' + d.pm + '/' + d.zrs : '';
+            const reason = ok ? '计入' : (d.reason || '排除');
+            return '<div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' +
+                '<span style="color:#888;">' + esc(d.xnxq) + '</span> ' +
+                '<b style="color:' + color + ';">' + esc(d.kcmc) + '</b> ' +
+                esc(String(d.xf == null ? '' : d.xf)) + '学分 ' + esc(d.score) + '分' + esc(pm) +
+                ' <span style="color:' + (ok ? '#6c6' : '#f96') + ';">[' + esc(reason) + ']</span></div>';
+        }).join('');
+        return rows;
     }
 
     // ==================== 排除规则（沿用 v10 口径，类别代码按新接口 kclbdm 扩充） ====================
@@ -363,7 +323,7 @@
         panel.style.cssText = 'position:fixed;bottom:10px;right:10px;z-index:2147483646;background:rgba(0,0,0,0.88);color:#fff;border-radius:8px;font-size:13px;line-height:1.6;width:430px;box-shadow:0 2px 10px rgba(0,0,0,0.5);user-select:none;overflow:hidden;';
         panel.innerHTML =
             '<div id="ustb-header" style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;cursor:move;background:rgba(255,255,255,0.1);font-weight:bold;">' +
-                '<span>📊 USTB 成绩增强 v11</span>' +
+                '<span>📊 USTB 成绩增强 v11.3</span>' +
                 '<button id="ustb-close" style="background:transparent;border:none;color:#fff;font-size:18px;cursor:pointer;padding:0 4px;line-height:1;">×</button>' +
             '</div>' +
             '<div id="ustb-content" style="padding:10px 12px;">等待操作…</div>' +
@@ -386,6 +346,15 @@
         });
         document.getElementById('ustb-one-btn').addEventListener('click', onOneClick);
         document.getElementById('ustb-batch-btn').addEventListener('click', onBatchClick);
+        // 课程明细折叠（事件委托，查询重渲染后依然有效）
+        document.getElementById('ustb-content').addEventListener('click', e => {
+            if (!e.target.classList || !e.target.classList.contains('ustb-detail-toggle')) return;
+            const d = document.getElementById('ustb-detail');
+            if (!d) return;
+            const showing = d.style.display === 'none';
+            d.style.display = showing ? 'block' : 'none';
+            e.target.textContent = (showing ? '▲' : '▶') + e.target.textContent.replace(/^[▲▶]\s*/, '');
+        });
         let drag = false, sx, sy, ox, oy;
         const header = document.getElementById('ustb-header');
         header.addEventListener('mousedown', e => {
@@ -415,7 +384,7 @@
         setContent('⏳ 查询 ' + xh + ' …');
         try {
             // 单人查询并行取一次学籍用于展示姓名/专业（批量查询用 Excel 姓名列，不多耗请求）
-            const [{ rows, raw, stu }, xjInfo] = await Promise.all([
+            const [{ rows, stu }, xjInfo] = await Promise.all([
                 getGrades(xh),
                 getXueji(xh).catch(() => null)
             ]);
@@ -423,30 +392,12 @@
             const xm = (xjInfo && safeText(xjInfo.xm)) || safeText(stu.xm);
             const zy = (xjInfo && safeText(xjInfo.zymc)) || safeText(stu.zymc);
             const who = xm ? xm + '（' + zy + '）' : xh;
-            const swapped = swapTable(raw || [], xh);
-            if (!swapped) {
-                openGrcjcxTab();
-                setContent(
-                    '<div>✅ ' + who + '（共 ' + stats.total + ' 门记录）</div>' +
-                    '<div style="margin-top:4px;">📈 加权均分：<b style="font-size:16px;">' + (stats.score != null ? stats.score.toFixed(4) : 'N/A') + '</b></div>' +
-                    '<div>学分 ' + stats.credits.toFixed(1) + ' ｜ 计入 ' + stats.valid + ' 门 ｜ 排除 ' + stats.excluded + ' 门</div>' +
-                    '<div style="color:#9fe;margin-top:4px;">📋 正在打开成绩页并切换表格（最长等10秒）…</div>'
-                );
-                swapTableWithRetry(raw || [], xh, 10, (ok) => {
-                    setContent(
-                        '<div>✅ ' + who + '（共 ' + stats.total + ' 门记录）</div>' +
-                        '<div style="margin-top:4px;">📈 加权均分：<b style="font-size:16px;">' + (stats.score != null ? stats.score.toFixed(4) : 'N/A') + '</b></div>' +
-                        '<div>学分 ' + stats.credits.toFixed(1) + ' ｜ 计入 ' + stats.valid + ' 门 ｜ 排除 ' + stats.excluded + ' 门</div>' +
-                        (ok ? '<div style="color:#9fe;margin-top:4px;">📋 表格已切换为该学生成绩</div>' : '<div style="color:#ffb;font-size:12px;">表格未能自动切换——请手动点开“学生学习进度查询”页后再查一次</div>')
-                    );
-                });
-                return;
-            }
             setContent(
                 '<div>✅ ' + who + '（共 ' + stats.total + ' 门记录）</div>' +
                 '<div style="margin-top:4px;">📈 加权均分：<b style="font-size:16px;">' + (stats.score != null ? stats.score.toFixed(4) : 'N/A') + '</b></div>' +
                 '<div>学分 ' + stats.credits.toFixed(1) + ' ｜ 计入 ' + stats.valid + ' 门 ｜ 排除 ' + stats.excluded + ' 门' + (xnxq ? ' ｜ 筛选 ' + xnxq : '') + '</div>' +
-                '<div style="color:#9fe;margin-top:4px;">📋 上方表格已切换为该学生成绩</div>'
+                '<div class="ustb-detail-toggle" style="cursor:pointer;color:#9fe;margin-top:4px;user-select:none;">▶ 课程明细（' + stats.total + '）</div>' +
+                '<div id="ustb-detail" style="display:none;max-height:220px;overflow:auto;font-size:11px;line-height:1.7;margin-top:4px;border-top:1px solid rgba(255,255,255,0.15);padding-top:4px;">' + detailHtml(stats.details) + '</div>'
             );
         } catch (e) {
             setContent('❌ 查询失败：' + e.message);
@@ -520,8 +471,7 @@
             const s = students[i];
             setContent('<div>📊 批量查询中…</div><div>进度：' + (i + 1) + ' / ' + students.length + '</div><div>当前：' + s.xh + ' ' + s.name + '</div>');
             try {
-                const { rows, raw, stu } = await getGrades(s.xh);
-                swapTable(raw || [], s.xh); // 旧版行为：批量时表格随查询切换
+                const { rows, stu } = await getGrades(s.xh);
                 const stats = calc(rows, xnxq);
                 const xm = s.name || safeText(stu.xm);
                 results.push({ xh: s.xh, name: xm, score: stats.score, credits: stats.credits, valid: stats.valid, excluded: stats.excluded, total: stats.total, error: '', _details: stats.details });
@@ -581,7 +531,7 @@
 
     // ==================== 启动 ====================
     function start() {
-        log('启动 v11.2.4，当前页面:', location.href);
+        log('启动 v11.3.0，当前页面:', location.href);
         ensurePanel();
         getOwnXh();
         setContent('✅ 已就绪（2026-11 接口收紧适配）<div style="font-size:11px;color:#aaa;margin-top:4px;">getXs(方案) → queryXflbyq1(成绩)；辅修课按辅修方案+教学计划自动识别排除；<br>查自己时自动合并课程排名（他人成绩教务已不提供排名）；拓展/创新创业等类别课按新接口分类排除。</div>');
