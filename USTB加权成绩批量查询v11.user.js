@@ -97,6 +97,13 @@
         const j = await postJson('/cjgl/cjzhtjcx/cjcx/queryXflbyq1', qBody);
         const list = (j && j.xflbyqkc) || [];
         if (!Array.isArray(list)) throw new Error(xh + ' 成绩查询失败');
+        // 按学期降序排列（与旧接口展示一致：最新学期在最上），同学期内保持接口原始顺序
+        list.forEach((r, i) => { r._ord = i; });
+        list.sort((a, b) => {
+            const sa = safeText(a.xnxqmc || a.xnxq), sb = safeText(b.xnxqmc || b.xnxq);
+            if (sa !== sb) return sa < sb ? 1 : (sa > sb ? -1 : 0);
+            return a._ord - b._ord;
+        });
         // 辅修课标记：出现在辅修方案成绩集、且不在主修教学计划里的课程（sffx 参数无效，需自行区分）
         if (fa.fu) {
             try {
