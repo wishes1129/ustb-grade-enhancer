@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         USTB-BYYT-加权成绩·课程排名·批量查询
 // @namespace    https://github.com/wishes1129/ustb-grade-enhancer
-// @version      11.2.2
+// @version      11.2.3
 // @description  适配2026年11月接口收紧：旧 grcjcxByXjid 已固定返回本人成绩，改走 getXs(学号→主修方案) + queryXflbyq1(→成绩)，学籍ID缺失回退 queryXueji；辅修课按辅修方案+教学计划自动识别排除；本人查询合并课程排名；加权计算、单人/Excel批量查询、成绩页表格联动
 // @author       wishes1129 (汪其年)
 // @match        https://byyt.ustb.edu.cn/*
@@ -96,7 +96,12 @@
         }
         const qBody = { current: 1, pageSize: 500, xjid: xjid, nj: safeText(zhu.nj) || stu.njmc || null,
             zyfxdm: zhu.zyfxdm || null, pylx: zhu.pylx || '1', fah: zhu.fah, sffx: '0' };
-        const j = await postJson('/cjgl/cjzhtjcx/cjcx/queryXflbyq1', qBody);
+        // 并行拉取：成绩 + 主修教学计划 + 辅修教学计划（有辅修方案才取；均按 fah 缓存，同方案共享）
+        const planP = getPlan(safeText(zhu.xh) || xh, zhu.fah).catch(e => { log('教学计划获取失败', e.message); return null; });
+        const fuPlanP = fa.fu ? getPlan(safeText(zhu.xh) || xh, fa.fu.fah).catch(e => { log('辅修计划获取失败', e.message); return null; }) : Promise.resolve(null);
+        const [j, plan, fuPlan] = await Promise.all([
+            postJson('/cjgl/cjzhtjcx/cjcx/queryXflbyq1', qBody), planP, fuPlanP
+        ]);
         const list = (j && j.xflbyqkc) || [];
         if (!Array.isArray(list)) throw new Error(xh + ' 成绩查询失败');
         // 按学期降序排列（与旧接口展示一致：最新学期在最上），同学期内保持接口原始顺序
@@ -106,20 +111,14 @@
             if (sa !== sb) return sa < sb ? 1 : (sa > sb ? -1 : 0);
             return a._ord - b._ord;
         });
-        // 辅修课标记：出现在辅修方案成绩集、且不在主修教学计划里的课程（sffx 参数无效，需自行区分）
-        let plan = null;
-        try { plan = await getPlan(safeText(zhu.xh) || xh, zhu.fah); } catch (e) { log('教学计划获取失败', e.message); }
-        if (fa.fu) {
-            try {
-                const fuJ = await postJson('/cjgl/cjzhtjcx/cjcx/queryXflbyq1', Object.assign({}, qBody, { fah: fa.fu.fah }));
-                const fuKeys = new Set(((fuJ && fuJ.xflbyqkc) || []).map(r => safeText(r.kcdm)).filter(Boolean));
-                if (fuKeys.size && plan) {
-                    for (const r of list) {
-                        const kcdm = safeText(r.kcdm);
-                        if (kcdm && fuKeys.has(kcdm) && !plan.set.has(kcdm)) r.xscjlb = '辅修';
-                    }
-                }
-            } catch (e) { log('辅修标记失败(不影响主修成绩)', e.message); }
+        // 辅修课标记：属于辅修培养计划（教学计划课程集）、且不在主修教学计划里的课程。
+        // 注意：不使用辅修方案成绩集做差——主修选修课若被辅修方案认可会被误标（旧接口的
+        // xscjlb=辅修 标签同样有此问题，此处以培养计划口径为准）
+        if (fuPlan && fuPlan.set.size) {
+            for (const r of list) {
+                const kcdm = safeText(r.kcdm);
+                if (kcdm && fuPlan.set.has(kcdm) && (!plan || !plan.set.has(kcdm))) r.xscjlb = '辅修';
+            }
         }
         // 展示字段补齐：表格列读取 kclb(课程类别)/kcxz(课程性质)/khfs(考核方式)/yxmc(开课院系)，
         // 新接口这些字段为空。方案内课程用教学计划清单映射；方案外课程用 kclb_list 字典补类别
@@ -529,7 +528,7 @@
                 results.push({ xh: s.xh, name: s.name, score: null, credits: 0, valid: 0, excluded: 0, total: 0, error: err.message || String(err), _details: [] });
                 log('✗', s.xh, s.name, '失败:', err.message);
             }
-            await new Promise(r => setTimeout(r, 500));
+            await new Promise(r => setTimeout(r, 300));
         }
         const validList = results.filter(r => r.score != null);
         validList.sort((a, b) => b.score - a.score);
@@ -580,7 +579,7 @@
 
     // ==================== 启动 ====================
     function start() {
-        log('启动 v11.2.2，当前页面:', location.href);
+        log('启动 v11.2.3，当前页面:', location.href);
         ensurePanel();
         getOwnXh();
         setContent('✅ 已就绪（2026-11 接口收紧适配）<div style="font-size:11px;color:#aaa;margin-top:4px;">getXs(方案) → queryXflbyq1(成绩)；辅修课按辅修方案+教学计划自动识别排除；<br>查自己时自动合并课程排名（他人成绩教务已不提供排名）；拓展/创新创业等类别课按新接口分类排除。</div>');
