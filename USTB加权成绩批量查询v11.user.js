@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         USTB-BYYT-加权成绩·课程排名·批量查询
 // @namespace    https://github.com/wishes1129/ustb-grade-enhancer
-// @version      11.2.0
+// @version      11.2.1
 // @description  适配2026年11月接口收紧：旧 grcjcxByXjid 已固定返回本人成绩，改走 getXs(学号→主修方案) + queryXflbyq1(→成绩)，学籍ID缺失回退 queryXueji；辅修课按辅修方案+教学计划自动识别排除；本人查询合并课程排名；加权计算、单人/Excel批量查询、成绩页表格联动
 // @author       wishes1129 (汪其年)
 // @match        https://byyt.ustb.edu.cn/*
@@ -562,7 +562,7 @@
 
     // ==================== 启动 ====================
     function start() {
-        log('启动 v11.2.0，当前页面:', location.href);
+        log('启动 v11.2.1，当前页面:', location.href);
         ensurePanel();
         getOwnXh();
         setContent('✅ 已就绪（2026-11 接口收紧适配）<div style="font-size:11px;color:#aaa;margin-top:4px;">getXs(方案) → queryXflbyq1(成绩)；辅修课按辅修方案+教学计划自动识别排除；<br>查自己时自动合并课程排名（他人成绩教务已不提供排名）；拓展/创新创业等类别课按新接口分类排除。</div>');
