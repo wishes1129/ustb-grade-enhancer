@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         USTB-BYYT-加权成绩·课程排名·批量查询
 // @namespace    https://github.com/wishes1129/ustb-grade-enhancer
-// @version      11.1.0
-// @description  适配2026年11月接口收紧：旧 grcjcxByXjid 已固定返回本人成绩，改走 getXs(学号→主修方案，含学籍GUID/培养方案号) + queryXflbyq1(→成绩)，学籍ID缺失时回退 queryXueji；实时加权计算、单人/Excel批量查询、成绩页表格联动
+// @version      11.2.0
+// @description  适配2026年11月接口收紧：旧 grcjcxByXjid 已固定返回本人成绩，改走 getXs(学号→主修方案) + queryXflbyq1(→成绩)，学籍ID缺失回退 queryXueji；辅修课按辅修方案+教学计划自动识别排除；本人查询合并课程排名；加权计算、单人/Excel批量查询、成绩页表格联动
 // @author       wishes1129 (汪其年)
 // @match        https://byyt.ustb.edu.cn/*
 // @grant        unsafeWindow
@@ -17,11 +17,15 @@
     if (window.top !== window.self) return; // 只在顶层窗口注入
 
     // ==================== 接口层（2026-11 适配） ====================
-    // 旧接口 /cjgl/grcjcx/grcjcxByXjid 现在忽略传入的 xjid、固定返回登录本人成绩。
-    // 查他人改为：getXs（学号→培养方案数组，主修 falxdm='1' 含 xjid/fah/nj）→ queryXflbyq1
-    // （xjid=学籍ID GUID + fah → 已修课程成绩）。注意 getXs 对 xjid 的返回不稳定（实测同一学号
-    // 时而返回完整记录、时而缺失），缺失时回退 /component/queryXueji（表单接口，key=学号→GUID）。
-    // 新接口不返回课程排名（pm/zrs）。
+    // 旧接口 /cjgl/grcjcx/grcjcxByXjid 现在忽略传入的 xjid、固定返回登录本人成绩（但仍返回本人
+    // 课程排名 pm/zrs 与学生成绩类别 xscjlb）。
+    // 查任意学生成绩改为：getXs（学号→培养方案数组，主修 falxdm='1' 含 xjid/fah/nj）→ queryXflbyq1
+    // （xjid=学籍ID GUID + fah → 已修课程成绩，注意其 sffx 参数无效、xscjlb/pm/kclbmc 等字段为空）。
+    // 辅修课识别：getXs 有辅修方案（falxdm='2'）时查辅修方案成绩集，与主修教学计划课程集
+    // （/xspyyjsfasq/queryGrjhKcList1，表单接口，按 fah 缓存）相减，交集外标记 xscjlb='辅修'。
+    // 本人查询时从旧接口合并课程排名 pm/zrs。getXs 的 xjid 不稳定，缺失时回退 queryXueji（表单）。
+    let OWN_XH = ''; // 登录本人学号（启动后按需取一次）
+    const PLAN_CACHE = new Map(); // fah → 主修教学计划课程代码集合（同方案学生共享）
     const JSON_HEADERS = { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest', 'RoleCode': '01' };
     async function postJson(path, body) {
         const res = await fetch(path, { method: 'POST', credentials: 'include', headers: JSON_HEADERS, body: JSON.stringify(body) });
@@ -39,6 +43,15 @@
         if (!j) throw new Error('接口无响应: ' + path);
         return j;
     }
+    async function getOwnXh() {
+        if (OWN_XH) return OWN_XH;
+        try {
+            const res = await fetch('/user/me', { credentials: 'include', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+            const me = await res.json().catch(() => null);
+            OWN_XH = safeText(me && (me.yhdm || me.username)).toUpperCase();
+        } catch (e) { OWN_XH = ''; }
+        return OWN_XH;
+    }
     // 学号 → 学籍记录（GUID 学籍ID、姓名、年级、专业），queryXueji 兜底/展示用
     async function getXueji(xh) {
         const j = await postForm('/component/queryXueji', { key: xh, pageNum: 1, pageSize: 10 });
@@ -48,33 +61,85 @@
         if (!s || !s.id) throw new Error(xh + ' 学籍未找到');
         return s; // { id: '60EE...', xh, xm, njmc, zymc, bjmc, ... }
     }
-    // 学号 → 主修培养方案记录（content 为方案数组：falxdm='1' 主修、'2' 辅修，按 falxdm 选，勿依赖顺序）
-    async function getFah(xh) {
+    // 学号 → 方案数组整理：主修条目（falxdm='1'）+ 可选辅修条目（'2'）+ 课程类别字典
+    async function getFa(xh) {
         const j = await postJson('/cjgl/cjzhtjcx/cjcx/getXs', { xjidorxh: xh, pylx: '1' });
         const arr = j && j.content && (Array.isArray(j.content) ? j.content : [j.content]) || [];
-        const s = arr.find(e => e && e.falxdm === '1') || arr[0];
-        if (!s || !s.fah) throw new Error(xh + ' 培养方案未找到');
-        return s; // { xh, xjid?, nj, pylx, fah, ... }（xjid 可能缺失，见 getGrades 兜底）
+        const zhu = arr.find(e => e && e.falxdm === '1') || arr[0];
+        if (!zhu || !zhu.fah) throw new Error(xh + ' 培养方案未找到');
+        const fu = arr.find(e => e && e.falxdm === '2' && e.fah) || null;
+        const kclbMap = {};
+        for (const item of (zhu.kclb_list || [])) kclbMap[safeText(item.dm)] = safeText(item.mc);
+        return { zhu: zhu, fu: fu, kclbMap: kclbMap };
     }
-    // 学籍ID + 主修方案 → 全部已修课程成绩（queryXflbyq1，按培养方案口径）
-    // sffx='0' 只取主修（服务端排除辅修）；bkcxbj 含补考/重修标记
+    // 主修教学计划课程代码集合（按 fah 缓存，同方案学生共享）
+    async function getPlanKcdm(xh, fah) {
+        if (PLAN_CACHE.has(fah)) return PLAN_CACHE.get(fah);
+        const j = await postForm('/xspyyjsfasq/queryGrjhKcList1', { pylx: '1', pylb: '1', xh: xh, fah: fah });
+        const list = (j && Array.isArray(j.content)) ? j.content : [];
+        const set = new Set(list.map(r => safeText(r.kcdm)).filter(Boolean));
+        PLAN_CACHE.set(fah, set);
+        return set;
+    }
+    // 学籍ID + 主修方案 → 全部已修课程成绩（queryXflbyq1）
     async function getGrades(xh) {
-        const xs = await getFah(xh);
-        let xjid = xs.xjid, stu = null;
+        const fa = await getFa(xh);
+        const zhu = fa.zhu;
+        let xjid = zhu.xjid, stu = null;
         if (xjid) {
-            stu = { xh: xs.xh || xh, xm: '', zymc: '', njmc: xs.nj || '' };
+            stu = { xh: safeText(zhu.xh) || xh, xm: '', zymc: '', njmc: safeText(zhu.nj) };
         } else {
             stu = await getXueji(xh); // getXs 未带学籍ID时兜底
             xjid = stu.id;
         }
-        const j = await postJson('/cjgl/cjzhtjcx/cjcx/queryXflbyq1', {
-            current: 1, pageSize: 500, xjid: xjid, nj: xs.nj || stu.njmc || null,
-            zyfxdm: xs.zyfxdm || null, pylx: xs.pylx || '1', fah: xs.fah, sffx: '0'
-        });
-        const list = j && j.xflbyqkc;
+        const qBody = { current: 1, pageSize: 500, xjid: xjid, nj: safeText(zhu.nj) || stu.njmc || null,
+            zyfxdm: zhu.zyfxdm || null, pylx: zhu.pylx || '1', fah: zhu.fah, sffx: '0' };
+        const j = await postJson('/cjgl/cjzhtjcx/cjcx/queryXflbyq1', qBody);
+        const list = (j && j.xflbyqkc) || [];
         if (!Array.isArray(list)) throw new Error(xh + ' 成绩查询失败');
-        const rows = [];
+        // 辅修课标记：出现在辅修方案成绩集、且不在主修教学计划里的课程（sffx 参数无效，需自行区分）
+        if (fa.fu) {
+            try {
+                const fuJ = await postJson('/cjgl/cjzhtjcx/cjcx/queryXflbyq1', Object.assign({}, qBody, { fah: fa.fu.fah }));
+                const fuKeys = new Set(((fuJ && fuJ.xflbyqkc) || []).map(r => safeText(r.kcdm)).filter(Boolean));
+                if (fuKeys.size) {
+                    const req = await getPlanKcdm(safeText(zhu.xh) || xh, zhu.fah);
+                    for (const r of list) {
+                        const kcdm = safeText(r.kcdm);
+                        if (kcdm && fuKeys.has(kcdm) && !req.has(kcdm)) r.xscjlb = '辅修';
+                    }
+                }
+            } catch (e) { log('辅修标记失败(不影响主修成绩)', e.message); }
+        }
+        // 课程类别名兜底：新接口 kclbmc 常为空，用 getXs 的 kclb_list 字典补齐（展示+排除规则都依赖）
         for (const r of list) {
+            if (!safeText(r.kclbmc) && r.kclbdm && fa.kclbMap[safeText(r.kclbdm)]) r.kclbmc = fa.kclbMap[safeText(r.kclbdm)];
+        }
+        // 本人查询：从旧接口合并课程排名 pm/zrs（旧接口只认登录本人）
+        try {
+            if (await getOwnXh() === xh.toUpperCase()) {
+                const meJ = await postJson('/cjgl/grcjcx/grcjcxByXjid', { xn: null, xq: null, kcmc: null, cxbj: '-1', pylx: '1', current: 1, pageSize: 500, xscjlb: null, sffx: null, xjid: xh });
+                const meMap = new Map((((meJ && meJ.content && meJ.content.list) || [])).map(r => [safeText(r.kcdm) + '|' + safeText(r.xnxqmc || r.xnxq), r]));
+                for (const r of list) {
+                    const o = meMap.get(safeText(r.kcdm) + '|' + safeText(r.xnxqmc || r.xnxq));
+                    if (o && o.pm != null && o.pm !== '') { r.pm = o.pm; r.zrs = o.zrs; }
+                }
+            }
+        } catch (e) { log('排名合并失败', e.message); }
+        // 展示行整理：去掉方案联查产生的空行/重复行（同课同学期多记录时优先保留有成绩的）
+        const dispMap = new Map();
+        for (const r of list) {
+            if (!safeText(r.kcmc) && !(r.zpcj != null && r.zpcj !== '')) continue;
+            const key = safeText(r.kcdm) + '|' + safeText(r.xnxqmc || r.xnxq);
+            const prev = dispMap.get(key);
+            if (!prev) { dispMap.set(key, r); continue; }
+            const prevScore = prev.zpcj != null && prev.zpcj !== '';
+            const curScore = r.zpcj != null && r.zpcj !== '';
+            if (curScore && !prevScore) dispMap.set(key, r);
+        }
+        const raw = [...dispMap.values()];
+        const rows = [];
+        for (const r of raw) {
             const score = (r.zpcj != null && r.zpcj !== '') ? r.zpcj : (r.zzcj != null ? r.zzcj : r.cj);
             if (score == null || score === '') continue; // 未出成绩的跳过
             rows.push({
@@ -84,7 +149,7 @@
                 bkcxbj: safeText(r.bkcxbj)
             });
         }
-        return { rows: rows, raw: list, stu: stu };
+        return { rows: rows, raw: raw, stu: stu };
     }
 
     // ==================== 页面表格联动 ====================
@@ -146,8 +211,9 @@
         setTimeout(() => swapTableWithRetry(rawRows, xh, attempts - 1, done), 1000);
     }
 
-    // ==================== 排除规则（沿用旧逻辑） ====================
-    const KCLBDM_EXCLUDE = { '55': '专业拓展', '27': '创新创业', '18': '国防公益' };
+    // ==================== 排除规则（沿用 v10 口径，类别代码按新接口 kclbdm 扩充） ====================
+    // 新接口 kclbmc 常为空，按代码排除比按名称更可靠；代码含义来自 getXs 的 kclb_list 字典
+    const KCLBDM_EXCLUDE = { '55': '专业拓展', '56': '本专业外(专业拓展)', '57': '专业拓展-总', '27': '创新创业', '23': '素质拓展', '18': '国防公益' };
     const KCDM_EXCLUDE = new Set([
         '11501021', '11501022', '11501061', '11501062', '1150113',
         '1151002', '312010Y',
@@ -207,26 +273,33 @@
     function calc(rows, xnxqFilter) {
         let totalS = 0, totalC = 0, valid = 0, excl = 0;
         const details = [];
-        const seen = new Set();
-        for (const item of rows) {
-            const key = (item.kcdm || '') + '|' + (item.xnxq || '');
-            if (seen.has(key)) continue;
-            seen.add(key);
-            const xnxq = safeText(item.xnxq);
-            if (xnxqFilter && !xnxq.startsWith(xnxqFilter)) continue;
+        // 预计算每条记录的判定结果
+        const items = rows.map(item => {
             const reason = getExcludeReason(item);
             const xf = toNum(item.xf);
             const scoreText = safeText(item.cj);
             const score = toNum(scoreText);
+            return { item: item, reason: reason, xf: xf, score: score, counted: !reason && xf > 0 && score !== null };
+        });
+        // 同课同学期多条记录时优先保留可计入的那条（避免方案联查重复行被误排除）
+        const grouped = new Map();
+        for (const e of items) {
+            const key = (e.item.kcdm || '') + '|' + (e.item.xnxq || '');
+            const prev = grouped.get(key);
+            if (!prev || (e.counted && !prev.counted)) grouped.set(key, e);
+        }
+        for (const e of grouped.values()) {
+            const xnxq = safeText(e.item.xnxq);
+            if (xnxqFilter && !xnxq.startsWith(xnxqFilter)) continue;
             let counted = false;
-            if (reason) { excl++; }
-            else if (xf && xf > 0 && score !== null) { totalS += xf * score; totalC += xf; valid++; counted = true; }
+            if (e.reason) { excl++; }
+            else if (e.counted) { totalS += e.xf * e.score; totalC += e.xf; valid++; counted = true; }
             else { excl++; }
             details.push({
-                xnxq: xnxq, kcdm: safeText(item.kcdm), kcmc: safeText(item.kcmc),
-                xf: xf, score: scoreText, counted: counted ? '是' : '否',
-                pm: safeText(item.pm), zrs: safeText(item.zrs), xscjlb: safeText(item.xscjlb),
-                reason: reason || (counted ? '' : (score === null ? '成绩非数字' : '其他'))
+                xnxq: xnxq, kcdm: safeText(e.item.kcdm), kcmc: safeText(e.item.kcmc),
+                xf: e.xf, score: safeText(e.item.cj), counted: counted ? '是' : '否',
+                pm: safeText(e.item.pm), zrs: safeText(e.item.zrs), xscjlb: safeText(e.item.xscjlb),
+                reason: e.reason || (counted ? '' : (e.score === null ? '成绩非数字' : '其他'))
             });
         }
         return { score: totalC > 0 ? totalS / totalC : null, credits: totalC, valid: valid, excluded: excl, total: details.length, details: details };
@@ -482,9 +555,10 @@
 
     // ==================== 启动 ====================
     function start() {
-        log('启动 v11.1.0，当前页面:', location.href);
+        log('启动 v11.2.0，当前页面:', location.href);
         ensurePanel();
-        setContent('✅ 已就绪（2026-11 接口收紧适配）<div style="font-size:11px;color:#aaa;margin-top:4px;">查询流程：getXs(学号→主修方案+学籍GUID) → queryXflbyq1(→成绩)，学籍ID缺失时自动回退 queryXueji。<br>新接口不再返回课程排名(pm/zrs)，排名列已移除。批量每人约 2-3 个请求。</div>');
+        getOwnXh();
+        setContent('✅ 已就绪（2026-11 接口收紧适配）<div style="font-size:11px;color:#aaa;margin-top:4px;">getXs(方案) → queryXflbyq1(成绩)；辅修课按辅修方案+教学计划自动识别排除；<br>查自己时自动合并课程排名（他人成绩教务已不提供排名）；拓展/创新创业等类别课按新接口分类排除。</div>');
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
     else start();
